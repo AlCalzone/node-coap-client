@@ -8,7 +8,7 @@ import { getSocketAddressFromURLSafeHostname, getURLSafeHostname } from "./lib/H
 import { Origin } from "./lib/Origin.js";
 import { SocketWrapper } from "./lib/SocketWrapper.js";
 import { Message, MessageCode, MessageCodes, MessageType } from "./Message.js";
-import { BlockOption, findOption, NumericOption, Option, Options } from "./Option.js";
+import { BinaryOption, BlockOption, findOption, NumericOption, Option, Options } from "./Option.js";
 // initialize debugging
 import debugPackage from "debug";
 import { logMessage } from "./lib/LogMessage.js";
@@ -81,6 +81,7 @@ class PendingRequest implements IPendingRequest {
 	public url: string;
 	public originalMessage: Message; // allows resending the message, includes token and message id
 	public partialResponse: Message; // allows buffering for block-wise message receipt
+	public blockRestartCount: number = 0;
 	public retransmit: RetransmissionInfo;
 	// either (request):
 	public promise: Promise<CoapResponse>;
@@ -133,6 +134,16 @@ const RETRANSMISSION_PARAMS = {
 const TOKEN_LENGTH = 4;
 /** How many concurrent messages are allowed. Should be 1 */
 const MAX_CONCURRENCY = 1;
+/** Maximum number of block-wise transfer restarts before failing */
+const MAX_BLOCK_RESTARTS = 5;
+
+function haveMatchingETag(prev: Message, curr: Message): boolean {
+	const prevETag = findOption(prev.options, "ETag") as BinaryOption | undefined;
+	const currETag = findOption(curr.options, "ETag") as BinaryOption | undefined;
+	if (prevETag == null && currETag == null) return true;
+	if (prevETag == null || currETag == null) return false;
+	return prevETag.rawValue.equals(currETag.rawValue);
+}
 
 function incrementToken(token: Buffer): Buffer {
 	const len = token.length;
@@ -526,41 +537,81 @@ export class CoapClient {
 		request.retransmit = null;
 	}
 
+	private static sendAckIfConfirmable(request: PendingRequest, coapMsg: Message): void {
+		if (coapMsg.type !== MessageType.CON) return;
+		debug(`sending ACK for message 0x${coapMsg.messageId.toString(16)}`);
+		const ACK = CoapClient.createMessage(
+			MessageType.ACK,
+			MessageCodes.empty,
+			coapMsg.messageId,
+		);
+		CoapClient.send(request.connection, ACK, "immediate");
+	}
+
+	private static failBlockTransfer(request: PendingRequest, reason: string): void {
+		if (request.observe) {
+			request.partialResponse = null;
+			request.blockRestartCount = 0;
+			CoapClient.stopRetransmission(request);
+			request.concurrency = 0;
+		} else {
+			if (request.promise != null) {
+				(request.promise as DeferredPromise<CoapResponse>).reject(new Error(reason));
+			}
+			CoapClient.forgetRequest({ request });
+		}
+	}
+
+	/**
+	 * Sends a Block2 request for a specific block number and size on an existing pending request.
+	 */
+	private static requestBlock(request: PendingRequest, blockNumber: number, blockSize: number) {
+		const message = request.originalMessage;
+		const connection = request.connection;
+
+		// stop retransmission of the previous block request before replacing it
+		CoapClient.stopRetransmission(request);
+
+		// requests for another block are a new message with a new message id
+		const oldMsgID = message.messageId;
+		message.messageId = connection.lastMsgId = incrementMessageID(connection.lastMsgId);
+		// update the dictionary so the request is still found by message id
+		CoapClient.pendingRequestsByMsgID.set(message.messageId, request);
+		CoapClient.pendingRequestsByMsgID.delete(oldMsgID);
+
+		// even if the original request was an observe, the partial requests are not
+		// replace any previous Block2 option so the request has exactly one Block2 with M=0 (isLast=true)
+		message.options = message.options.filter(o => o.name !== "Observe" && o.name !== "Block2");
+		message.options.push(Options.Block2(blockNumber, true, blockSize));
+
+		// enable retransmission for this updated request
+		request.retransmit = CoapClient.createRetransmissionInfo(message.messageId);
+		// release the previous block's concurrency slot before queuing the next request
+		request.concurrency = 0;
+		// and enqueue it for sending
+		CoapClient.send(connection, message, "high");
+	}
+
 	/**
 	 * When the server responds with block-wise responses, this requests the next block.
 	 * @param request The original request which resulted in a block-wise response
 	 */
 	private static requestNextBlock(request: PendingRequest) {
-		const message = request.originalMessage;
-		const connection = request.connection;
+		// respect the server's most recent response options for block number and negotiated size
+		const { blockNumber, blockSize } = findOption(request.partialResponse.options, "Block2") as BlockOption;
+		CoapClient.requestBlock(request, blockNumber + 1, blockSize);
+	}
 
-		// requests for the next block are a new message with a new message id
-		const oldMsgID = message.messageId;
-		message.messageId = connection.lastMsgId = incrementMessageID(connection.lastMsgId);
-		// this means we have to update the dictionaries aswell, so the request is still found
-		CoapClient.pendingRequestsByMsgID.set(message.messageId, request);
-		CoapClient.pendingRequestsByMsgID.delete(oldMsgID);
-
-		// even if the original request was an observe, the partial requests are not
-		message.options = message.options.filter(o => o.name !== "Observe");
-
-		// Change (or create) the Block2 option, so the server knows which block to send
-		let block2Opt = findOption(message.options, "Block2") as BlockOption;
-		if (block2Opt == null) {
-			// respect the response options and request the next block
-			const { blockNumber, blockSize } = findOption(request.partialResponse.options, "Block2") as BlockOption;
-			block2Opt = Options.Block2(blockNumber + 1, true, blockSize);
-			message.options.push(block2Opt);
-		} else {
-			// we know the params to use, just request the next block
-			block2Opt.isLastBlock = true;
-			block2Opt.blockNumber++;
+	private static restartBlockTransfer(request: PendingRequest, blockSize: number, reason: string): void {
+		request.partialResponse = null;
+		if (request.blockRestartCount >= MAX_BLOCK_RESTARTS) {
+			debug(`aborting block-wise transfer after ${request.blockRestartCount} restarts: ${reason}`);
+			CoapClient.failBlockTransfer(request, reason);
+			return;
 		}
-
-		// enable retransmission for this updated request
-		request.retransmit = CoapClient.createRetransmissionInfo(message.messageId);
-		// and enqueue it for sending
-		CoapClient.send(connection, message, "high");
+		request.blockRestartCount++;
+		debug(`restarting block-wise transfer from block 0 (${request.blockRestartCount}/${MAX_BLOCK_RESTARTS}): ${reason}`);
+		CoapClient.requestBlock(request, 0, blockSize);
 	}
 
 	/**
@@ -713,8 +764,14 @@ export class CoapClient {
 				const request = CoapClient.findRequest({ token: tokenString });
 				if (request) {
 
-					// if the message is an acknowledgement, stop resending
-					if (coapMsg.type === MessageType.ACK) {
+					// always acknowledge confirmable responses before any early return
+					CoapClient.sendAckIfConfirmable(request, coapMsg);
+
+					// only stop retransmission if this ACK matches the currently active request message
+					const isCurrentMsgAck =
+						coapMsg.type === MessageType.ACK &&
+						coapMsg.messageId === request.originalMessage.messageId;
+					if (isCurrentMsgAck) {
 						debug(`received ACK for message 0x${coapMsg.messageId.toString(16)}, stopping retransmission...`);
 						CoapClient.stopRetransmission(request);
 					}
@@ -731,19 +788,60 @@ export class CoapClient {
 					if (coapMsg.isPartialMessage()) {
 						// Check if we expect more blocks
 						const blockOption = findOption(coapMsg.options, "Block2") as BlockOption; // we know this is != null
-						// TODO: check for outdated partial responses
 
-						// remember the most recent message, but extend the stored buffer beforehand
-						if (request.partialResponse != null) {
-							// TODO: we should check if we got the correct fragment
-							// https://github.com/AlCalzone/node-coap-client/issues/26
+						if (request.partialResponse == null) {
+							// expecting the first block (byteOffset 0)
+							if (blockOption.byteOffset !== 0) {
+								CoapClient.restartBlockTransfer(
+									request,
+									blockOption.blockSize,
+									`received unexpected initial block offset ${blockOption.byteOffset}`,
+								);
+								return;
+							}
+							request.partialResponse = coapMsg;
+						} else if (!haveMatchingETag(request.partialResponse, coapMsg)) {
+							// resource representation changed mid-transfer
+							if (blockOption.byteOffset === 0) {
+								if (request.blockRestartCount >= MAX_BLOCK_RESTARTS) {
+									debug(`aborting block-wise transfer after ${request.blockRestartCount} restarts: ETag changed`);
+									CoapClient.failBlockTransfer(request, "Block-wise transfer failed: resource ETag changed too many times");
+									return;
+								}
+								request.blockRestartCount++;
+								request.partialResponse = coapMsg;
+							} else {
+								CoapClient.restartBlockTransfer(
+									request,
+									blockOption.blockSize,
+									"resource ETag changed during block-wise transfer",
+								);
+								return;
+							}
+						} else {
+							const expectedOffset = request.partialResponse.payload.length;
+							if (blockOption.byteOffset < expectedOffset) {
+								// duplicate or outdated block (including duplicate block 0) - ignore cleanly
+								debug(`ignoring outdated block at offset ${blockOption.byteOffset} (expected ${expectedOffset})`);
+								return;
+							}
+							if (blockOption.byteOffset > expectedOffset) {
+								// skipped or out-of-order block - restart from block 0 without corrupting payload
+								CoapClient.restartBlockTransfer(
+									request,
+									blockOption.blockSize,
+									`received block offset ${blockOption.byteOffset} (expected ${expectedOffset})`,
+								);
+								return;
+							}
 							coapMsg.payload = Buffer.concat([request.partialResponse.payload, coapMsg.payload]);
+							request.partialResponse = coapMsg;
 						}
-						request.partialResponse = coapMsg;
 
 						if (blockOption.isLastBlock) {
 							// delete the partial response, so we don't get false information on later observe updates
 							request.partialResponse = null;
+							request.blockRestartCount = 0;
 						} else {
 							CoapClient.requestNextBlock(request);
 							responseIsComplete = false;
@@ -752,10 +850,16 @@ export class CoapClient {
 
 					// Now that we have a response, also reduce the request's concurrency,
 					// so other requests can be fired off
-					if (coapMsg.type === MessageType.ACK) request.concurrency = 0;
+					if (isCurrentMsgAck) request.concurrency = 0;
 
 					// while we only have a partial response, we cannot return it to the caller yet
 					if (!responseIsComplete) return;
+
+					// ensure retransmission stops once a complete response is accepted (e.g. observe or separate CON/NON)
+					if (request.observe) {
+						CoapClient.stopRetransmission(request);
+						request.concurrency = 0;
+					}
 
 					// prepare the response
 					const response: CoapResponse = {
@@ -772,17 +876,6 @@ export class CoapClient {
 						(request.promise as DeferredPromise<CoapResponse>).resolve(response);
 						// after handling one-time requests, delete the info about them
 						CoapClient.forgetRequest({ request });
-					}
-
-					// also acknowledge the packet if neccessary
-					if (coapMsg.type === MessageType.CON) {
-						debug(`sending ACK for message 0x${coapMsg.messageId.toString(16)}`);
-						const ACK = CoapClient.createMessage(
-							MessageType.ACK,
-							MessageCodes.empty,
-							coapMsg.messageId,
-						);
-						CoapClient.send(request.connection, ACK, "immediate");
 					}
 
 				} else { // request == null
